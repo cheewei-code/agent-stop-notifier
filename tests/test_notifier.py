@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+import install
+import notifier
+import configure
+
+
+class FakeResponse:
+    def __init__(self, body: bytes = b'{"ok": true}') -> None:
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self) -> bytes:
+        return self.body
+
+
+class NotifierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config = self.root / "config.json"
+        self.config.write_text(
+            json.dumps({"bot_token": "SECRET_TOKEN", "chat_id": "123456"}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_message_mapping_and_fallback(self) -> None:
+        self.assertEqual(notifier.message_for("claude"), "Claude Code 已停止，请到电脑查看。")
+        self.assertEqual(notifier.message_for("codex"), "Codex 已停止，请到电脑查看。")
+        self.assertEqual(notifier.message_for("test"), "测试程序已停止，请到电脑查看。")
+        self.assertEqual(notifier.message_for("other"), "AI coding agent 已停止，请到电脑查看。")
+
+    def test_config_read_success(self) -> None:
+        self.assertEqual(
+            notifier.load_config(self.config),
+            {"bot_token": "SECRET_TOKEN", "chat_id": "123456"},
+        )
+
+    def test_missing_and_invalid_config(self) -> None:
+        with self.assertRaisesRegex(notifier.NotificationError, "missing"):
+            notifier.load_config(self.root / "missing.json")
+        self.config.write_text("{broken", encoding="utf-8")
+        with self.assertRaisesRegex(notifier.NotificationError, "invalid JSON"):
+            notifier.load_config(self.config)
+
+    @patch("notifier.urlopen")
+    def test_payload_has_only_chat_and_fixed_message(self, mocked_open) -> None:
+        mocked_open.return_value = FakeResponse()
+        notifier.send_notification("codex", config_path=self.config)
+        request = mocked_open.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(
+            payload,
+            {"chat_id": "123456", "text": "Codex 已停止，请到电脑查看。"},
+        )
+        serialized = request.data.decode()
+        for forbidden in ("repository", "branch", "prompt", "event", "task"):
+            self.assertNotIn(forbidden, serialized.lower())
+        self.assertEqual(mocked_open.call_args.kwargs["timeout"], 10)
+
+    @patch("notifier.urlopen", return_value=FakeResponse())
+    def test_http_success(self, _mocked_open) -> None:
+        notifier.send_notification("test", config_path=self.config)
+
+    def test_timeout_http_and_api_errors(self) -> None:
+        failures = [
+            (TimeoutError(), "timed out"),
+            (HTTPError("safe-url", 500, "error", {}, None), "HTTP error"),
+            (URLError("offline"), "request failed"),
+        ]
+        for error, message in failures:
+            with self.subTest(message=message), patch("notifier.urlopen", side_effect=error):
+                with self.assertRaisesRegex(notifier.NotificationError, message):
+                    notifier.send_notification("test", config_path=self.config)
+        with patch("notifier.urlopen", return_value=FakeResponse(b'{"ok": false}')):
+            with self.assertRaisesRegex(notifier.NotificationError, "rejected"):
+                notifier.send_notification("test", config_path=self.config)
+
+    def test_log_does_not_leak_token_or_uncontrolled_reason(self) -> None:
+        log = self.root / "notify.log"
+        notifier.append_safe_log("SECRET_TOKEN https://api.telegram.org/botSECRET_TOKEN", log)
+        content = log.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_TOKEN", content)
+        self.assertIn("unexpected notification failure", content)
+        self.assertEqual(os.stat(log).st_mode & 0o777, 0o600)
+
+    @patch("notifier.send_notification", side_effect=notifier.NotificationError("network request failed"))
+    @patch("notifier.append_safe_log")
+    def test_normal_failure_returns_zero_and_strict_returns_one(self, _log, _send) -> None:
+        self.assertEqual(notifier.main(["codex"]), 0)
+        self.assertEqual(notifier.main(["test", "--strict"]), 1)
+
+    @patch("notifier.send_notification")
+    def test_extra_codex_json_is_ignored(self, send) -> None:
+        event = '{"prompt":"private","repository":"secret"}'
+        self.assertEqual(notifier.main(["codex", event]), 0)
+        send.assert_called_once_with("codex")
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_installer_preserves_config_and_is_idempotent(self) -> None:
+        config_dir = self.root / "config"
+        config_dir.mkdir()
+        config = config_dir / "config.json"
+        original = '{"bot_token":"REAL","chat_id":"42"}'
+        config.write_text(original, encoding="utf-8")
+        install.ensure_config_directory(config_dir)
+        install.ensure_config_directory(config_dir)
+        self.assertEqual(config.read_text(encoding="utf-8"), original)
+        self.assertEqual(os.stat(config).st_mode & 0o777, 0o600)
+
+        source = self.root / "source"
+        destination = self.root / "bin" / "notifier"
+        source.write_text("program", encoding="utf-8")
+        self.assertEqual(install.install_executable(source, destination), "installed")
+        self.assertEqual(install.install_executable(source, destination), "unchanged")
+        self.assertEqual(destination.read_text(encoding="utf-8"), "program")
+
+    def test_installer_refuses_executable_symlink(self) -> None:
+        source = self.root / "source"
+        target = self.root / "target"
+        destination = self.root / "notifier"
+        source.write_text("new", encoding="utf-8")
+        target.write_text("keep", encoding="utf-8")
+        destination.symlink_to(target)
+        with self.assertRaises(install.InstallError):
+            install.install_executable(source, destination)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_claude_merge_preserves_fields_and_avoids_duplicate(self) -> None:
+        path = self.root / "settings.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "theme": "dark",
+                    "hooks": {
+                        "Stop": [
+                            {"hooks": [{"type": "command", "command": "/existing"}]}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        command = "/home/user/.local/bin/agent-stop-notifier claude"
+        self.assertEqual(install.merge_claude_settings(path, command), "installed")
+        self.assertEqual(install.merge_claude_settings(path, command), "unchanged")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["theme"], "dark")
+        commands = [
+            hook["command"]
+            for group in data["hooks"]["Stop"]
+            for hook in group["hooks"]
+            if hook.get("type") == "command"
+        ]
+        self.assertEqual(commands.count(command), 1)
+        self.assertIn("/existing", commands)
+
+    def test_invalid_claude_json_is_not_modified(self) -> None:
+        path = self.root / "settings.json"
+        original = "{invalid"
+        path.write_text(original, encoding="utf-8")
+        with self.assertRaises(install.InstallError):
+            install.merge_claude_settings(path, "/command")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_conflicting_codex_notify_is_not_overwritten(self) -> None:
+        path = self.root / "config.toml"
+        original = 'notify = ["/existing"]\nmodel = "example"\n'
+        path.write_text(original, encoding="utf-8")
+        with self.assertRaises(install.ConfigConflict):
+            install.merge_codex_config(path, "/new")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_codex_merge_preserves_existing_config_and_is_idempotent(self) -> None:
+        path = self.root / "config.toml"
+        path.write_text('[projects."/tmp/example"]\ntrust_level = "trusted"\n', encoding="utf-8")
+        self.assertEqual(install.merge_codex_config(path, "/notifier"), "installed")
+        self.assertEqual(install.merge_codex_config(path, "/notifier"), "unchanged")
+        self.assertIn('projects."/tmp/example"', path.read_text(encoding="utf-8"))
+
+
+class CredentialStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.path = self.root / "config" / "config.json"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_creates_private_atomic_configuration(self) -> None:
+        self.assertEqual(
+            configure.atomic_write_config(self.path, "TOKEN_VALUE", "-100123"),
+            "created",
+        )
+        self.assertEqual(
+            json.loads(self.path.read_text(encoding="utf-8")),
+            {"bot_token": "TOKEN_VALUE", "chat_id": "-100123"},
+        )
+        self.assertEqual(os.stat(self.path.parent).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_existing_configuration_requires_explicit_overwrite(self) -> None:
+        self.path.parent.mkdir()
+        original = '{"bot_token":"KEEP","chat_id":"42"}'
+        self.path.write_text(original, encoding="utf-8")
+        with self.assertRaises(configure.ConfigurationExists):
+            configure.atomic_write_config(self.path, "NEW", "99")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+
+    def test_explicit_overwrite_keeps_private_backup(self) -> None:
+        self.path.parent.mkdir()
+        self.path.write_text('{"bot_token":"OLD","chat_id":"1"}', encoding="utf-8")
+        self.assertEqual(
+            configure.atomic_write_config(self.path, "NEW", "2", overwrite=True),
+            "updated",
+        )
+        backups = list(self.path.parent.glob("config.json.backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(os.stat(backups[0]).st_mode & 0o777, 0o600)
+        self.assertIn('"OLD"', backups[0].read_text(encoding="utf-8"))
+
+    def test_rejects_symlink_and_invalid_values(self) -> None:
+        target = self.root / "target.json"
+        target.write_text("keep", encoding="utf-8")
+        self.path.parent.mkdir()
+        self.path.symlink_to(target)
+        with self.assertRaises(configure.ConfigurationError):
+            configure.atomic_write_config(self.path, "TOKEN", "1", overwrite=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        with self.assertRaises(configure.ConfigurationError):
+            configure.atomic_write_config(self.root / "other.json", "has space", "1")
+
+    def test_rejects_symlinked_configuration_directory(self) -> None:
+        real_directory = self.root / "real"
+        linked_directory = self.root / "linked"
+        real_directory.mkdir()
+        linked_directory.symlink_to(real_directory, target_is_directory=True)
+        with self.assertRaises(configure.ConfigurationError):
+            configure.atomic_write_config(linked_directory / "config.json", "TOKEN", "1")
+        self.assertFalse((real_directory / "config.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
