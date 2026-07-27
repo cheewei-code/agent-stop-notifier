@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         # Preserve the original Codex event arguments for the existing notifier.
         # Their contents are never parsed, printed, or written to a log.
         run_quietly([*previous, *event_arguments])
-    run_quietly([str(telegram_notifier_path()), "codex"])
+    run_quietly([str(telegram_notifier_path()), "codex", *event_arguments])
     return 0
 
 

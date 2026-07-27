@@ -93,14 +93,77 @@ def ensure_config_directory(path: Path) -> None:
         config.chmod(0o600)
 
 
-def claude_completion_hook(command: str) -> dict[str, Any]:
-    return {
-        "matcher": "agent_completed",
-        "hooks": [{"type": "command", "command": command}],
-    }
+def command_hook(command: str) -> dict[str, Any]:
+    return {"hooks": [{"type": "command", "command": command}]}
 
 
-def merge_claude_settings(path: Path, command: str) -> str:
+def remove_commands_from_hook_event(
+    hooks: dict[str, Any],
+    event: str,
+    commands_to_remove: set[str],
+) -> bool:
+    groups = hooks.get(event)
+    if groups is None:
+        return False
+    if not isinstance(groups, list):
+        raise InstallError(f"Claude hooks.{event} must be a JSON array")
+    changed = False
+    retained_groups = []
+    for entry in groups:
+        if not isinstance(entry, dict):
+            raise InstallError(f"Claude hooks.{event} contains an unsupported entry")
+        commands = entry.get("hooks")
+        if not isinstance(commands, list):
+            raise InstallError(f"Claude hooks.{event} entry has no valid hooks array")
+        retained_commands = []
+        for hook in commands:
+            if not isinstance(hook, dict):
+                raise InstallError(f"Claude hooks.{event} contains an unsupported hook")
+            if (
+                hook.get("type") == "command"
+                and hook.get("command") in commands_to_remove
+            ):
+                changed = True
+            else:
+                retained_commands.append(hook)
+        if retained_commands:
+            retained_entry = dict(entry)
+            retained_entry["hooks"] = retained_commands
+            retained_groups.append(retained_entry)
+    if retained_groups:
+        hooks[event] = retained_groups
+    else:
+        del hooks[event]
+    return changed
+
+
+def ensure_command_hook(
+    hooks: dict[str, Any],
+    event: str,
+    command: str,
+) -> bool:
+    groups = hooks.get(event)
+    if groups is None:
+        groups = []
+        hooks[event] = groups
+    if not isinstance(groups, list):
+        raise InstallError(f"Claude hooks.{event} must be a JSON array")
+    for entry in groups:
+        if not isinstance(entry, dict):
+            raise InstallError(f"Claude hooks.{event} contains an unsupported entry")
+        commands = entry.get("hooks")
+        if not isinstance(commands, list):
+            raise InstallError(f"Claude hooks.{event} entry has no valid hooks array")
+        for hook in commands:
+            if not isinstance(hook, dict):
+                raise InstallError(f"Claude hooks.{event} contains an unsupported hook")
+            if hook.get("type") == "command" and hook.get("command") == command:
+                return False
+    groups.append(command_hook(command))
+    return True
+
+
+def merge_claude_settings(path: Path, executable: str) -> str:
     if path.is_symlink():
         raise InstallError("Claude settings must not be a symbolic link")
     existed = path.exists()
@@ -120,65 +183,84 @@ def merge_claude_settings(path: Path, command: str) -> str:
         data["hooks"] = hooks
     if not isinstance(hooks, dict):
         raise InstallError("Claude hooks must be a JSON object")
-    changed = False
-    stop_hooks = hooks.get("Stop")
-    if stop_hooks is not None:
-        if not isinstance(stop_hooks, list):
-            raise InstallError("Claude hooks.Stop must be a JSON array")
-        retained_groups = []
-        for entry in stop_hooks:
-            if not isinstance(entry, dict):
-                raise InstallError("Claude hooks.Stop contains an unsupported entry")
-            commands = entry.get("hooks")
-            if not isinstance(commands, list):
-                raise InstallError("Claude hooks.Stop entry has no valid hooks array")
-            retained_commands = []
-            for hook in commands:
-                if not isinstance(hook, dict):
-                    raise InstallError("Claude hooks.Stop contains an unsupported hook")
-                if hook.get("type") == "command" and hook.get("command") == command:
-                    changed = True
-                else:
-                    retained_commands.append(hook)
-            if retained_commands:
-                retained_entry = dict(entry)
-                retained_entry["hooks"] = retained_commands
-                retained_groups.append(retained_entry)
-        if retained_groups:
-            hooks["Stop"] = retained_groups
-        else:
-            del hooks["Stop"]
-
-    notification_hooks = hooks.get("Notification")
-    if notification_hooks is None:
-        notification_hooks = []
-        hooks["Notification"] = notification_hooks
-    if not isinstance(notification_hooks, list):
-        raise InstallError("Claude hooks.Notification must be a JSON array")
-
-    installed = False
-    for entry in notification_hooks:
-        if not isinstance(entry, dict):
-            raise InstallError("Claude hooks.Notification contains an unsupported entry")
-        commands = entry.get("hooks")
-        if not isinstance(commands, list):
-            raise InstallError("Claude hooks.Notification entry has no valid hooks array")
-        for hook in commands:
-            if not isinstance(hook, dict):
-                raise InstallError("Claude hooks.Notification contains an unsupported hook")
-            if (
-                entry.get("matcher") == "agent_completed"
-                and hook.get("type") == "command"
-                and hook.get("command") == command
-            ):
-                installed = True
-
-    if not installed:
-        notification_hooks.append(claude_completion_hook(command))
-        changed = True
+    legacy_command = f"{executable} claude"
+    stop_command = f"{executable} claude-stop"
+    cancel_command = f"{executable} claude-cancel"
+    changed = remove_commands_from_hook_event(
+        hooks,
+        "Notification",
+        {legacy_command, stop_command, cancel_command},
+    )
+    changed = (
+        remove_commands_from_hook_event(hooks, "Stop", {legacy_command})
+        or changed
+    )
+    changed = ensure_command_hook(hooks, "Stop", stop_command) or changed
+    for event in ("UserPromptSubmit", "PreToolUse", "SubagentStart", "PostToolBatch"):
+        changed = ensure_command_hook(hooks, event, cancel_command) or changed
     if not changed:
         return "unchanged"
 
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    json.loads(rendered)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if existed:
+        shutil.copy2(path, backup_path(path))
+    atomic_write(path, rendered)
+    json.loads(path.read_text(encoding="utf-8"))
+    return "installed"
+
+
+def codex_prompt_hook(command: str) -> dict[str, Any]:
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+def merge_codex_hooks(path: Path, command: str) -> str:
+    if path.is_symlink():
+        raise InstallError("Codex hooks must not be a symbolic link")
+    existed = path.exists()
+    if existed:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise InstallError("Codex hooks JSON is invalid or unreadable") from exc
+        if not isinstance(data, dict):
+            raise InstallError("Codex hooks root must be a JSON object")
+    else:
+        data = {}
+
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+        data["hooks"] = hooks
+    if not isinstance(hooks, dict):
+        raise InstallError("Codex hooks must be a JSON object")
+    prompt_hooks = hooks.get("UserPromptSubmit")
+    if prompt_hooks is None:
+        prompt_hooks = []
+        hooks["UserPromptSubmit"] = prompt_hooks
+    if not isinstance(prompt_hooks, list):
+        raise InstallError("Codex hooks.UserPromptSubmit must be a JSON array")
+
+    for entry in prompt_hooks:
+        if not isinstance(entry, dict):
+            raise InstallError(
+                "Codex hooks.UserPromptSubmit contains an unsupported entry"
+            )
+        commands = entry.get("hooks")
+        if not isinstance(commands, list):
+            raise InstallError(
+                "Codex hooks.UserPromptSubmit entry has no valid hooks array"
+            )
+        for hook in commands:
+            if not isinstance(hook, dict):
+                raise InstallError(
+                    "Codex hooks.UserPromptSubmit contains an unsupported hook"
+                )
+            if hook.get("type") == "command" and hook.get("command") == command:
+                return "unchanged"
+
+    prompt_hooks.append(codex_prompt_hook(command))
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     json.loads(rendered)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -323,6 +405,7 @@ def main() -> int:
     previous_notify = config_dir / "codex-previous-notify.json"
     claude_settings = home / ".claude" / "settings.json"
     codex_config = home / ".codex" / "config.toml"
+    codex_hooks = home / ".codex" / "hooks.json"
     command = str(executable)
 
     try:
@@ -333,7 +416,7 @@ def main() -> int:
             dispatcher_executable,
         )
         ensure_config_directory(config_dir)
-        claude_result = merge_claude_settings(claude_settings, f"{command} claude")
+        claude_result = merge_claude_settings(claude_settings, command)
         try:
             codex_result = merge_codex_config(
                 codex_config,
@@ -341,8 +424,13 @@ def main() -> int:
                 dispatcher=str(dispatcher_executable) if merge_codex_notify else None,
                 previous_notify_path=previous_notify if merge_codex_notify else None,
             )
+            codex_hook_result = merge_codex_hooks(
+                codex_hooks,
+                f"{command} codex-cancel",
+            )
         except ConfigConflict as exc:
             codex_result = f"CONFLICT — {exc}"
+            codex_hook_result = "not installed because Codex notify conflicts"
     except InstallError as exc:
         print(f"ERROR: {exc}")
         return 1
@@ -356,6 +444,7 @@ def main() -> int:
     print(f"Config directory: ready — {config_dir}")
     print(f"Claude completion hook: {claude_result} — {claude_settings}")
     print(f"Codex notify: {codex_result} — {codex_config}")
+    print(f"Codex prompt hook: {codex_hook_result} — {codex_hooks}")
     if not (config_dir / "config.json").exists():
         print(f"Credentials: not configured — run {configure_executable}")
     return 0

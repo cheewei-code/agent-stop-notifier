@@ -4,13 +4,13 @@
 
 ## English
 
-Agent Stop Notifier is a small, user-level macOS utility. It sends a Telegram reminder when Claude Code emits an `agent_completed` notification or when Codex CLI invokes its user-level `notify` command.
+Agent Stop Notifier is a small, user-level macOS utility. It sends a Telegram reminder after the Claude Code main agent stops responding or after Codex CLI invokes its user-level `notify` command.
 
 It sends only one of these fixed messages:
 
-- `Claude Code 已停止，请到电脑查看。`
-- `Codex 已停止，请到电脑查看。`
-- Manual test: `测试程序已停止，请到电脑查看。`
+- `Claude Code has stopped. Please check your computer.`
+- `Codex has stopped. Please check your computer.`
+- Manual test: `The test program has stopped. Please check your computer.`
 
 It never sends prompts, task names, repository or branch names, code, results, error details, or Codex event JSON. It has no background daemon, web service, database, or third-party Python dependency.
 
@@ -35,8 +35,9 @@ The installer:
 - copies standalone executables to `~/.local/bin/`;
 - creates `~/.config/agent-stop-notifier/` with mode `700`;
 - preserves an existing credential file and restricts it to mode `600`;
-- safely merges a user-level Claude Code `Notification: agent_completed` hook;
+- safely merges a Claude Code `Stop` hook plus activity-cancellation hooks;
 - adds a user-level Codex `notify` setting only when there is no conflict;
+- adds a Codex `UserPromptSubmit` hook that cancels an alert when the same thread continues;
 - can explicitly preserve and wrap an existing Codex notifier;
 - creates timestamped backups before changing existing Claude or Codex configuration.
 
@@ -128,13 +129,14 @@ Strict test mode returns a nonzero exit code on delivery failure:
 
 Failure logs are stored at `~/.config/agent-stop-notifier/notify.log`. Logs contain only controlled error categories, never tokens, chat IDs, task content, or event JSON.
 
-### Claude Code completion hook
+### Claude Code completion hooks
 
-Claude Code 2.1.198 or newer is required for the `agent_completed` notification type. The installer preserves existing settings and hooks in `~/.claude/settings.json`, removes this tool's older `Stop` registration if present, then adds an absolute-path command under `Notification` with matcher `agent_completed`:
+The installer preserves existing settings and hooks in `~/.claude/settings.json`, removes this tool's invalid legacy `Notification: agent_completed` registration, then adds two absolute-path commands:
 
-```text
-~/.local/bin/agent-stop-notifier claude
-```
+- `Stop` runs `~/.local/bin/agent-stop-notifier claude-stop` when the main agent finishes responding.
+- `UserPromptSubmit`, `PreToolUse`, `SubagentStart`, and `PostToolBatch` run `~/.local/bin/agent-stop-notifier claude-cancel` when work continues.
+
+The completion alert uses a 30-second quiet window per Claude session. A new prompt, tool call, subagent start, or completed tool batch in the same session cancels the pending alert, covering both manual prompts and automatic continuation. Hook input is used only to derive a one-way session filename hash; prompts, tool data, and assistant messages are never stored, logged, or sent to Telegram.
 
 Use a new, independent Claude Code session and complete a task for end-to-end verification. A valid configuration file alone does not prove that the hook fired.
 
@@ -146,7 +148,9 @@ When no existing top-level `notify` conflicts, the installer adds this to `~/.co
 notify = ["/Users/YOU/.local/bin/agent-stop-notifier", "codex"]
 ```
 
-Codex may append event JSON. The notifier ignores all unnecessary extra arguments and never logs them. Use a new Codex CLI session for end-to-end verification. Codex Desktop, CLI, and IDE extensions are not guaranteed to invoke `notify` in the same way.
+Codex appends event JSON for its currently supported `agent-turn-complete` event. That event marks one turn, not a later whole-process shutdown. To avoid an early Telegram alert while Codex immediately continues, the notifier uses a 10-second quiet window per Codex thread. The installer also adds a `UserPromptSubmit` hook to `~/.codex/hooks.json`; a new turn in the same thread cancels the pending alert, while a newer completion event replaces it and restarts the window.
+
+Only a random token is stored in a mode-`600` pending-state file. The thread ID is used only to derive a one-way filename hash; prompts, results, repository data, and event JSON are never written to disk, logged, or sent to Telegram. Use a new Codex CLI session for end-to-end verification. Codex Desktop, CLI, and IDE extensions are not guaranteed to invoke `notify` in the same way.
 
 If Codex already has a different `notify`, the normal installer reports `CONFLICT` and leaves it unchanged. To explicitly preserve that notifier and also enable Telegram, run:
 
@@ -157,7 +161,7 @@ python3 install.py --merge-codex-notify
 This stores the previous argv array in the private, mode-`600` file `~/.config/agent-stop-notifier/codex-previous-notify.json` and points Codex to `~/.local/bin/agent-stop-notifier-codex-dispatcher`. On each event, the dispatcher:
 
 1. passes the original Codex event arguments unchanged to the previous notifier;
-2. invokes the Telegram notifier without the event JSON;
+2. passes the event privately to the Telegram notifier only to apply the same per-thread quiet window;
 3. suppresses notifier failures so they do not mark the Codex turn as failed.
 
 The merge supports a safely identifiable single-line top-level `notify`. Ambiguous or unsupported TOML formatting is left unchanged.
@@ -174,16 +178,17 @@ Codex reads `~/.codex/config.toml` when a process starts. After installing or ch
 codex
 ```
 
-4. submit a minimal prompt such as:
+4. run `/hooks`, review the new user-level `UserPromptSubmit` hook, and trust its exact command;
+5. submit a minimal prompt such as:
 
 ```text
 Reply only with "Done".
 ```
 
-When the turn completes, Telegram should receive:
+About 10 seconds after the latest completion event from that thread, Telegram should receive:
 
 ```text
-Codex 已停止，请到电脑查看。
+Codex has stopped. Please check your computer.
 ```
 
 Opening only a new chat inside an already-running process may not reload the configuration. Restart the process or application instead.
@@ -211,7 +216,7 @@ Production Claude and Codex integrations call the notifier directly and do not u
 
 ### Uninstall
 
-Remove only this tool's `agent_completed` entry from `hooks.Notification` in `~/.claude/settings.json`. For a direct Codex installation, remove this tool's top-level `notify`. For a dispatcher installation, restore the previous notify from the timestamped Codex backup or the private `codex-previous-notify.json` before removing the dispatcher; do not simply delete it and lose the previous behavior. Confirm that the resulting JSON and TOML still parse, then remove the executables:
+Remove this tool's `claude-stop` entry from `hooks.Stop` and its `claude-cancel` entries from `hooks.UserPromptSubmit`, `hooks.PreToolUse`, `hooks.SubagentStart`, and `hooks.PostToolBatch` in `~/.claude/settings.json`. Remove this tool's `codex-cancel` entry from `hooks.UserPromptSubmit` in `~/.codex/hooks.json`. For a direct Codex installation, remove this tool's top-level `notify`. For a dispatcher installation, restore the previous notify from the timestamped Codex backup or the private `codex-previous-notify.json` before removing the dispatcher; do not simply delete it and lose the previous behavior. Confirm that the resulting JSON and TOML still parse, then remove the executables:
 
 ```bash
 rm "$HOME/.local/bin/agent-stop-notifier"
@@ -225,19 +230,19 @@ If no longer needed, manually remove `~/.config/agent-stop-notifier/` after conf
 
 Telegram requests have a finite timeout. Delivery failures do not mark the original Claude Code or Codex task as failed. Strict mode is for manual tests only and is not used by production hooks.
 
-This utility cannot cover every stopping condition. A notification may be absent after power loss, force-kill, an agent crash that prevents hook execution, or a network outage. Claude decides when to emit `agent_completed`, while Codex `notify` currently runs on `agent-turn-complete`; neither event is guaranteed to match every user's definition of one large task phase. A received Telegram message proves only the notifier-to-Telegram path; it does not by itself prove that a Claude hook or Codex notify fired end to end.
+This utility cannot cover every stopping condition. A notification may be absent after power loss, force-kill, an agent crash that prevents hook execution, a user interrupt (which does not fire Claude's `Stop` hook), or a network outage. Claude `Stop` and Codex `agent-turn-complete` are turn-level events; neither is guaranteed to match every user's definition of one large task phase. A received Telegram message proves only the notifier-to-Telegram path; it does not by itself prove that a Claude hook or Codex notify fired end to end.
 
 ---
 
 ## 简体中文
 
-Agent Stop Notifier 是一个 macOS 用户级小工具。Claude Code 发出 `agent_completed` notification，或 Codex CLI 调用用户级 `notify` 时，它会通过 Telegram 提醒你回到电脑查看。
+Agent Stop Notifier 是一个 macOS 用户级小工具。Claude Code 主代理停止响应后，或 Codex CLI 调用用户级 `notify` 时，它会通过 Telegram 提醒你回到电脑查看。
 
 它只发送以下固定消息之一：
 
-- `Claude Code 已停止，请到电脑查看。`
-- `Codex 已停止，请到电脑查看。`
-- 手动测试：`测试程序已停止，请到电脑查看。`
+- `Claude Code has stopped. Please check your computer.`
+- `Codex has stopped. Please check your computer.`
+- 手动测试：`The test program has stopped. Please check your computer.`
 
 它不会发送 prompt、任务名称、repository、branch、代码、执行结果、错误原因或 Codex event JSON。工具没有后台 daemon、Web 服务、数据库或第三方 Python dependency。
 
@@ -262,8 +267,9 @@ python3 install.py
 - 把独立可执行程序复制到 `~/.local/bin/`；
 - 创建权限为 `700` 的 `~/.config/agent-stop-notifier/`；
 - 保留已有 credential 文件，并将其权限收紧为 `600`；
-- 安全合并 Claude Code 用户级 `Notification: agent_completed` Hook；
+- 安全合并 Claude Code `Stop` Hook 与活动取消 Hook；
 - 仅在没有冲突时添加 Codex 用户级 `notify`；
+- 添加 Codex `UserPromptSubmit` Hook，在同一 thread 继续时取消待发送提醒；
 - 可在明确要求时保留并包装已有 Codex notifier；
 - 修改已有 Claude/Codex 配置前创建 timestamp backup。
 
@@ -357,11 +363,12 @@ chmod 600 "$HOME/.config/agent-stop-notifier/config.json"
 
 ### Claude Code 完成 Hook
 
-`agent_completed` notification type 要求 Claude Code 2.1.198 或更新版本。安装程序保留 `~/.claude/settings.json` 中的已有设置和 Hook，移除本工具旧版的 `Stop` 注册，然后在 matcher 为 `agent_completed` 的 `Notification` 下加入绝对路径 command：
+安装程序会保留 `~/.claude/settings.json` 中的已有设置和 Hook，移除本工具无效的旧版 `Notification: agent_completed` 注册，然后添加两个绝对路径 command：
 
-```text
-~/.local/bin/agent-stop-notifier claude
-```
+- `Stop` 在主代理完成响应时运行 `~/.local/bin/agent-stop-notifier claude-stop`。
+- `UserPromptSubmit`、`PreToolUse`、`SubagentStart` 和 `PostToolBatch` 在工作继续时运行 `~/.local/bin/agent-stop-notifier claude-cancel`。
+
+完成提醒为每个 Claude session 使用 30 秒安静窗口；同一 session 出现新 prompt、tool call、subagent 启动或 tool batch 完成时都会取消待发送提醒，覆盖手动 prompt 和自动续跑。Hook input 只用于生成单向 session filename hash；prompt、tool data 和 assistant message 都不会被保存、记录或发送到 Telegram。
 
 使用新的独立 Claude Code session 完成一个任务，才能端到端验证。配置文件有效本身不能证明 Hook 已触发。
 
@@ -373,7 +380,9 @@ chmod 600 "$HOME/.config/agent-stop-notifier/config.json"
 notify = ["/Users/YOU/.local/bin/agent-stop-notifier", "codex"]
 ```
 
-Codex 可能追加 event JSON；程序会忽略所有不需要的额外参数且不记录内容。使用新的 Codex CLI session 进行端到端验证。Codex Desktop、CLI 和 IDE extension 不保证以相同方式触发 `notify`。
+Codex 会为目前支持的 `agent-turn-complete` event 追加 event JSON。该 event 表示一轮完成，不是更晚的整个 process 退出。为避免 Codex 立即继续时过早发送 Telegram，notifier 会为每个 Codex thread 使用 10 秒安静窗口。installer 还会在 `~/.codex/hooks.json` 添加 `UserPromptSubmit` Hook；同一 thread 开始新一轮时会取消待发送提醒，出现更新的完成 event 时则会替换提醒并重新计时。
+
+程序只在权限为 `600` 的 pending-state 文件中保存随机 token。thread ID 仅用于生成单向 filename hash；prompt、结果、repository 数据和 event JSON 都不会写入磁盘、日志或发送到 Telegram。使用新的 Codex CLI session 进行端到端验证。Codex Desktop、CLI 和 IDE extension 不保证以相同方式触发 `notify`。
 
 如果 Codex 已有不同的 `notify`，普通 installer 会报告 `CONFLICT` 并保持不变。若要明确保留原 notifier，同时启用 Telegram，运行：
 
@@ -384,7 +393,7 @@ python3 install.py --merge-codex-notify
 该操作把原 argv array 保存在 repository 外、权限为 `600` 的 `~/.config/agent-stop-notifier/codex-previous-notify.json`，并让 Codex 调用 `~/.local/bin/agent-stop-notifier-codex-dispatcher`。每次收到 event 时，dispatcher 会：
 
 1. 把原始 Codex event arguments 原样交给之前的 notifier；
-2. 调用 Telegram notifier，但不传入 event JSON；
+2. 只为应用相同的 per-thread 安静窗口，把 event 私下传给 Telegram notifier；
 3. 吞掉 notifier failure，避免把 Codex turn 标记为失败。
 
 合并只支持能够安全识别的单行 top-level `notify`。若 TOML 格式存在歧义或不受支持，installer 会保持原文件不变。
@@ -401,16 +410,17 @@ Codex process 启动时读取 `~/.codex/config.toml`。安装或修改 `notify` 
 codex
 ```
 
-4. 提交一个最小 prompt，例如：
+4. 运行 `/hooks`，检查新增的用户级 `UserPromptSubmit` Hook，并信任其准确 command；
+5. 提交一个最小 prompt，例如：
 
 ```text
 只回复“完成”。
 ```
 
-当 turn 完成后，Telegram 应收到：
+同一 thread 的最后一个完成 event 约 10 秒后，Telegram 应收到：
 
 ```text
-Codex 已停止，请到电脑查看。
+Codex has stopped. Please check your computer.
 ```
 
 只在已经运行的 process 内建立新 chat 可能不会重新加载配置；应重启整个 process 或 application。
@@ -438,7 +448,7 @@ Automator 不是 runtime dependency。若要创建手动测试 Application，可
 
 ### 卸载
 
-只删除 `~/.claude/settings.json` 的 `hooks.Notification` 中属于本工具的 `agent_completed` 项。若 Codex 是直接安装，可删除本工具的 top-level `notify`；若使用 dispatcher，必须先从 timestamped Codex backup 或私有 `codex-previous-notify.json` 恢复原 notify，不能直接删除而丢失原行为。确认修改后的 JSON/TOML 仍能解析，然后删除 executable：
+删除 `~/.claude/settings.json` 的 `hooks.Stop` 中属于本工具的 `claude-stop` 项，以及 `hooks.UserPromptSubmit`、`hooks.PreToolUse`、`hooks.SubagentStart` 和 `hooks.PostToolBatch` 中的 `claude-cancel` 项；并删除 `~/.codex/hooks.json` 的 `hooks.UserPromptSubmit` 中属于本工具的 `codex-cancel` 项。若 Codex 是直接安装，可删除本工具的 top-level `notify`；若使用 dispatcher，必须先从 timestamped Codex backup 或私有 `codex-previous-notify.json` 恢复原 notify，不能直接删除而丢失原行为。确认修改后的 JSON/TOML 仍能解析，然后删除 executable：
 
 ```bash
 rm "$HOME/.local/bin/agent-stop-notifier"
@@ -452,4 +462,4 @@ rm "$HOME/.local/bin/agent-stop-notifier-codex-dispatcher"
 
 Telegram 请求使用有限 timeout。发送失败不会把 Claude Code 或 Codex 原任务标记为失败。严格模式只供手动测试，不用于正式 Hook。
 
-本工具不能覆盖所有停止方式。断电、强制 kill、agent 崩溃到无法执行 Hook、网络中断时可能没有通知。Claude 决定何时发出 `agent_completed`，Codex `notify` 目前则在 `agent-turn-complete` 触发；两者都不保证与每位用户理解的整个大型任务阶段完全一致。收到 Telegram 消息只能证明 notifier 到 Telegram 的路径有效，不能单独证明 Claude Hook 或 Codex notify 已端到端触发。
+本工具不能覆盖所有停止方式。断电、强制 kill、agent 崩溃到无法执行 Hook、用户中断（不会触发 Claude `Stop` Hook）或网络中断时可能没有通知。Claude `Stop` 与 Codex `agent-turn-complete` 都是 turn-level event，不保证与每位用户理解的整个大型任务阶段完全一致。收到 Telegram 消息只能证明 notifier 到 Telegram 的路径有效，不能单独证明 Claude Hook 或 Codex notify 已端到端触发。

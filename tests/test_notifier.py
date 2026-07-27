@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
@@ -42,10 +43,22 @@ class NotifierTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_message_mapping_and_fallback(self) -> None:
-        self.assertEqual(notifier.message_for("claude"), "Claude Code 已停止，请到电脑查看。")
-        self.assertEqual(notifier.message_for("codex"), "Codex 已停止，请到电脑查看。")
-        self.assertEqual(notifier.message_for("test"), "测试程序已停止，请到电脑查看。")
-        self.assertEqual(notifier.message_for("other"), "AI coding agent 已停止，请到电脑查看。")
+        self.assertEqual(
+            notifier.message_for("claude"),
+            "Claude Code has stopped. Please check your computer.",
+        )
+        self.assertEqual(
+            notifier.message_for("codex"),
+            "Codex has stopped. Please check your computer.",
+        )
+        self.assertEqual(
+            notifier.message_for("test"),
+            "The test program has stopped. Please check your computer.",
+        )
+        self.assertEqual(
+            notifier.message_for("other"),
+            "The AI coding agent has stopped. Please check your computer.",
+        )
 
     def test_config_read_success(self) -> None:
         self.assertEqual(
@@ -68,7 +81,10 @@ class NotifierTests(unittest.TestCase):
         payload = json.loads(request.data)
         self.assertEqual(
             payload,
-            {"chat_id": "123456", "text": "Codex 已停止，请到电脑查看。"},
+            {
+                "chat_id": "123456",
+                "text": "Codex has stopped. Please check your computer.",
+            },
         )
         serialized = request.data.decode()
         for forbidden in ("repository", "branch", "prompt", "event", "task"):
@@ -108,10 +124,113 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(notifier.main(["test", "--strict"]), 1)
 
     @patch("notifier.send_notification")
-    def test_extra_codex_json_is_ignored(self, send) -> None:
-        event = '{"prompt":"private","repository":"secret"}'
+    @patch("notifier.schedule_codex_notification")
+    def test_codex_event_is_debounced(self, schedule, send) -> None:
+        event = (
+            '{"type":"agent-turn-complete","thread-id":"private",'
+            '"prompt":"private","repository":"secret"}'
+        )
         self.assertEqual(notifier.main(["codex", event]), 0)
+        schedule.assert_called_once()
+        self.assertEqual(schedule.call_args.args[0]["thread-id"], "private")
+        send.assert_not_called()
+
+    def test_codex_event_key_does_not_expose_thread_id(self) -> None:
+        key = notifier.codex_event_key(
+            {"type": "agent-turn-complete", "thread-id": "private-thread"}
+        )
+        self.assertEqual(len(key), 24)
+        self.assertNotIn("private", key)
+
+    @patch("notifier.cancel_codex_notification")
+    @patch("sys.stdin", new_callable=StringIO)
+    def test_codex_prompt_hook_cancels_pending_alert(self, stdin, cancel) -> None:
+        stdin.write(
+            '{"hook_event_name":"UserPromptSubmit","session_id":"private-thread",'
+            '"prompt":"private"}'
+        )
+        stdin.seek(0)
+        self.assertEqual(notifier.main(["codex-cancel"]), 0)
+        cancel.assert_called_once()
+        self.assertEqual(cancel.call_args.args[0]["session_id"], "private-thread")
+
+    @patch("notifier.schedule_claude_notification")
+    @patch("sys.stdin", new_callable=StringIO)
+    def test_claude_stop_hook_schedules_alert(self, stdin, schedule) -> None:
+        stdin.write(
+            '{"hook_event_name":"Stop","session_id":"private-session",'
+            '"last_assistant_message":"private"}'
+        )
+        stdin.seek(0)
+        self.assertEqual(notifier.main(["claude-stop"]), 0)
+        schedule.assert_called_once()
+        self.assertEqual(schedule.call_args.args[0]["session_id"], "private-session")
+
+    @patch("notifier.cancel_claude_notification")
+    @patch("sys.stdin", new_callable=StringIO)
+    def test_claude_prompt_hook_cancels_pending_alert(self, stdin, cancel) -> None:
+        stdin.write(
+            '{"hook_event_name":"UserPromptSubmit","session_id":"private-session",'
+            '"prompt":"private"}'
+        )
+        stdin.seek(0)
+        self.assertEqual(notifier.main(["claude-cancel"]), 0)
+        cancel.assert_called_once()
+        self.assertEqual(cancel.call_args.args[0]["session_id"], "private-session")
+
+    @patch("notifier.cancel_claude_notification")
+    @patch("sys.stdin", new_callable=StringIO)
+    def test_claude_tool_activity_cancels_pending_alert(self, stdin, cancel) -> None:
+        stdin.write(
+            '{"hook_event_name":"PreToolUse","session_id":"private-session",'
+            '"tool_name":"Bash","tool_input":{"command":"private"}}'
+        )
+        stdin.seek(0)
+        self.assertEqual(notifier.main(["claude-cancel"]), 0)
+        cancel.assert_called_once()
+        self.assertEqual(cancel.call_args.args[0]["session_id"], "private-session")
+
+    @patch("notifier.send_notification")
+    @patch("notifier.time.sleep")
+    @patch("notifier.codex_pending_path")
+    def test_codex_worker_sends_only_for_latest_token(
+        self,
+        pending_path,
+        _sleep,
+        send,
+    ) -> None:
+        state = self.root / "pending.token"
+        pending_path.return_value = state
+        state.write_text("latest", encoding="utf-8")
+        self.assertEqual(notifier.run_codex_worker("a" * 24, "stale"), 0)
+        send.assert_not_called()
+        self.assertTrue(state.exists())
+
+        self.assertEqual(notifier.run_codex_worker("a" * 24, "latest"), 0)
         send.assert_called_once_with("codex")
+        self.assertFalse(state.exists())
+
+    @patch("notifier.subprocess.Popen")
+    @patch("notifier.codex_pending_path")
+    def test_codex_scheduler_stores_only_random_token(
+        self,
+        pending_path,
+        popen,
+    ) -> None:
+        state = self.root / "pending.token"
+        pending_path.return_value = state
+        event = {
+            "type": "agent-turn-complete",
+            "thread-id": "private-thread",
+            "input-messages": ["private prompt"],
+        }
+        notifier.schedule_codex_notification(event, executable=self.root / "notifier")
+        stored = state.read_text(encoding="utf-8")
+        self.assertNotIn("private", stored)
+        self.assertEqual(os.stat(state).st_mode & 0o777, 0o600)
+        worker_args = popen.call_args.args[0]
+        self.assertEqual(worker_args[2], "_codex-worker")
+        self.assertEqual(worker_args[-1], stored)
 
 
 class InstallerTests(unittest.TestCase):
@@ -162,42 +281,66 @@ class InstallerTests(unittest.TestCase):
                             {
                                 "hooks": [
                                     {"type": "command", "command": "/existing"},
+                                ]
+                            }
+                        ],
+                        "Notification": [
+                            {
+                                "matcher": "agent_completed",
+                                "hooks": [
                                     {
                                         "type": "command",
                                         "command": (
                                             "/home/user/.local/bin/"
                                             "agent-stop-notifier claude"
                                         ),
-                                    },
-                                ]
+                                    }
+                                ],
                             }
-                        ]
+                        ],
                     },
                 }
             ),
             encoding="utf-8",
         )
-        command = "/home/user/.local/bin/agent-stop-notifier claude"
-        self.assertEqual(install.merge_claude_settings(path, command), "installed")
-        self.assertEqual(install.merge_claude_settings(path, command), "unchanged")
+        executable = "/home/user/.local/bin/agent-stop-notifier"
+        self.assertEqual(install.merge_claude_settings(path, executable), "installed")
+        self.assertEqual(install.merge_claude_settings(path, executable), "unchanged")
         data = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(data["theme"], "dark")
-        commands = [
+        stop_commands = [
             hook["command"]
             for group in data["hooks"]["Stop"]
             for hook in group["hooks"]
             if hook.get("type") == "command"
         ]
-        self.assertEqual(commands.count(command), 0)
-        self.assertIn("/existing", commands)
-        completion_hooks = [
+        self.assertIn("/existing", stop_commands)
+        self.assertEqual(
+            stop_commands.count(f"{executable} claude-stop"),
+            1,
+        )
+        cancel_commands = [
             hook["command"]
-            for group in data["hooks"]["Notification"]
-            if group.get("matcher") == "agent_completed"
+            for group in data["hooks"]["UserPromptSubmit"]
             for hook in group["hooks"]
             if hook.get("type") == "command"
         ]
-        self.assertEqual(completion_hooks.count(command), 1)
+        self.assertEqual(
+            cancel_commands.count(f"{executable} claude-cancel"),
+            1,
+        )
+        for event in ("PreToolUse", "SubagentStart", "PostToolBatch"):
+            event_commands = [
+                hook["command"]
+                for group in data["hooks"][event]
+                for hook in group["hooks"]
+                if hook.get("type") == "command"
+            ]
+            self.assertEqual(
+                event_commands.count(f"{executable} claude-cancel"),
+                1,
+            )
+        self.assertNotIn("Notification", data["hooks"])
 
     def test_invalid_claude_json_is_not_modified(self) -> None:
         path = self.root / "settings.json"
@@ -267,6 +410,42 @@ class InstallerTests(unittest.TestCase):
             )
         self.assertEqual(path.read_text(encoding="utf-8"), original)
         self.assertFalse(previous_path.exists())
+
+    def test_codex_prompt_hook_merge_preserves_existing_hooks(self) -> None:
+        path = self.root / "hooks.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "description": "keep",
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [
+                                    {"type": "command", "command": "/existing"}
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        command = "/notifier codex-cancel"
+        self.assertEqual(install.merge_codex_hooks(path, command), "installed")
+        self.assertEqual(install.merge_codex_hooks(path, command), "unchanged")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["description"], "keep")
+        self.assertEqual(
+            data["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/existing",
+        )
+        commands = [
+            hook["command"]
+            for group in data["hooks"]["UserPromptSubmit"]
+            for hook in group["hooks"]
+        ]
+        self.assertEqual(commands.count(command), 1)
 
 
 class CredentialStorageTests(unittest.TestCase):
@@ -353,7 +532,7 @@ class CodexDispatcherTests(unittest.TestCase):
             run_quietly.call_args_list,
             [
                 call(["/existing/notifier", "turn-ended", event]),
-                call(["/telegram-notifier", "codex"]),
+                call(["/telegram-notifier", "codex", event]),
             ],
         )
 
@@ -370,7 +549,9 @@ class CodexDispatcherTests(unittest.TestCase):
         run_quietly,
     ) -> None:
         self.assertEqual(codex_dispatcher.main(["private-event"]), 0)
-        run_quietly.assert_called_once_with(["/telegram-notifier", "codex"])
+        run_quietly.assert_called_once_with(
+            ["/telegram-notifier", "codex", "private-event"]
+        )
 
 
 if __name__ == "__main__":
