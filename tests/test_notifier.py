@@ -5,12 +5,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 
+import codex_dispatcher
+import configure
 import install
 import notifier
-import configure
 
 
 class FakeResponse:
@@ -158,7 +159,18 @@ class InstallerTests(unittest.TestCase):
                     "theme": "dark",
                     "hooks": {
                         "Stop": [
-                            {"hooks": [{"type": "command", "command": "/existing"}]}
+                            {
+                                "hooks": [
+                                    {"type": "command", "command": "/existing"},
+                                    {
+                                        "type": "command",
+                                        "command": (
+                                            "/home/user/.local/bin/"
+                                            "agent-stop-notifier claude"
+                                        ),
+                                    },
+                                ]
+                            }
                         ]
                     },
                 }
@@ -176,8 +188,16 @@ class InstallerTests(unittest.TestCase):
             for hook in group["hooks"]
             if hook.get("type") == "command"
         ]
-        self.assertEqual(commands.count(command), 1)
+        self.assertEqual(commands.count(command), 0)
         self.assertIn("/existing", commands)
+        completion_hooks = [
+            hook["command"]
+            for group in data["hooks"]["Notification"]
+            if group.get("matcher") == "agent_completed"
+            for hook in group["hooks"]
+            if hook.get("type") == "command"
+        ]
+        self.assertEqual(completion_hooks.count(command), 1)
 
     def test_invalid_claude_json_is_not_modified(self) -> None:
         path = self.root / "settings.json"
@@ -201,6 +221,52 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(install.merge_codex_config(path, "/notifier"), "installed")
         self.assertEqual(install.merge_codex_config(path, "/notifier"), "unchanged")
         self.assertIn('projects."/tmp/example"', path.read_text(encoding="utf-8"))
+
+    def test_codex_dispatcher_merge_preserves_previous_notify(self) -> None:
+        path = self.root / "config.toml"
+        previous_path = self.root / "private" / "codex-previous-notify.json"
+        path.write_text(
+            'notify = ["/existing/notifier", "turn-ended"]\nmodel = "example"\n',
+            encoding="utf-8",
+        )
+        result = install.merge_codex_config(
+            path,
+            "/telegram-notifier",
+            dispatcher="/dispatcher",
+            previous_notify_path=previous_path,
+        )
+        self.assertEqual(result, "installed")
+        self.assertEqual(
+            json.loads(previous_path.read_text(encoding="utf-8")),
+            ["/existing/notifier", "turn-ended"],
+        )
+        self.assertEqual(os.stat(previous_path).st_mode & 0o777, 0o600)
+        self.assertIn('notify = ["/dispatcher"]', path.read_text(encoding="utf-8"))
+        self.assertIn('model = "example"', path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            install.merge_codex_config(
+                path,
+                "/telegram-notifier",
+                dispatcher="/dispatcher",
+                previous_notify_path=previous_path,
+            ),
+            "unchanged",
+        )
+
+    def test_codex_dispatcher_refuses_ambiguous_multiline_notify(self) -> None:
+        path = self.root / "config.toml"
+        previous_path = self.root / "private" / "codex-previous-notify.json"
+        original = 'notify = [\n  "/existing/notifier",\n  "turn-ended",\n]\n'
+        path.write_text(original, encoding="utf-8")
+        with self.assertRaises(install.ConfigConflict):
+            install.merge_codex_config(
+                path,
+                "/telegram-notifier",
+                dispatcher="/dispatcher",
+                previous_notify_path=previous_path,
+            )
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertFalse(previous_path.exists())
 
 
 class CredentialStorageTests(unittest.TestCase):
@@ -263,6 +329,48 @@ class CredentialStorageTests(unittest.TestCase):
         with self.assertRaises(configure.ConfigurationError):
             configure.atomic_write_config(linked_directory / "config.json", "TOKEN", "1")
         self.assertFalse((real_directory / "config.json").exists())
+
+
+class CodexDispatcherTests(unittest.TestCase):
+    @patch("codex_dispatcher.run_quietly")
+    @patch(
+        "codex_dispatcher.load_previous_notify",
+        return_value=["/existing/notifier", "turn-ended"],
+    )
+    @patch(
+        "codex_dispatcher.telegram_notifier_path",
+        return_value=Path("/telegram-notifier"),
+    )
+    def test_preserves_event_for_existing_notifier_only(
+        self,
+        _telegram_path,
+        _load_previous,
+        run_quietly,
+    ) -> None:
+        event = '{"type":"agent-turn-complete","input-messages":["private"]}'
+        self.assertEqual(codex_dispatcher.main([event]), 0)
+        self.assertEqual(
+            run_quietly.call_args_list,
+            [
+                call(["/existing/notifier", "turn-ended", event]),
+                call(["/telegram-notifier", "codex"]),
+            ],
+        )
+
+    @patch("codex_dispatcher.run_quietly")
+    @patch("codex_dispatcher.load_previous_notify", return_value=None)
+    @patch(
+        "codex_dispatcher.telegram_notifier_path",
+        return_value=Path("/telegram-notifier"),
+    )
+    def test_missing_previous_config_still_notifies_telegram(
+        self,
+        _telegram_path,
+        _load_previous,
+        run_quietly,
+    ) -> None:
+        self.assertEqual(codex_dispatcher.main(["private-event"]), 0)
+        run_quietly.assert_called_once_with(["/telegram-notifier", "codex"])
 
 
 if __name__ == "__main__":
